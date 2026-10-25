@@ -1,23 +1,34 @@
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
-using ZXing.ImageSharp;
+using SkiaSharp;
+using ZXing;
 
 namespace OpenIPC.Viewer.App.Services;
 
-// Thin wrapper around ZXing.ImageSharp so callers don't bind to the binding's
-// type names. Returns the decoded text or null when no QR / barcode is found
-// in the image (no exception path — ZXing's Decode returns null on miss).
+// Decode with SkiaSharp (already used by the viewer) and pass a plain RGBA
+// buffer to ZXing. Keeping this adapter binding-free avoids pulling a second
+// image stack into the application solely for QR import.
 public static class QrImageDecoder
 {
-    public static async Task<string?> DecodeAsync(string imagePath, CancellationToken ct = default)
+    public static Task<string?> DecodeAsync(string imagePath, CancellationToken ct = default) =>
+        Task.Run(() => Decode(imagePath, ct), ct);
+
+    private static string? Decode(string imagePath, CancellationToken ct)
     {
-        await using var stream = File.OpenRead(imagePath);
-        using var image = await Image.LoadAsync<Rgba32>(stream, ct).ConfigureAwait(false);
-        var reader = new BarcodeReader<Rgba32>();
-        var result = reader.Decode(image);
+        ct.ThrowIfCancellationRequested();
+        using var image = SKBitmap.Decode(imagePath)
+            ?? throw new InvalidDataException($"Unsupported or invalid image: {imagePath}");
+        using var rgba = image.Copy(SKColorType.Rgba8888)
+            ?? throw new InvalidDataException($"Could not convert image to RGBA: {imagePath}");
+        ct.ThrowIfCancellationRequested();
+
+        var reader = new BarcodeReaderGeneric();
+        var result = reader.Decode(
+            rgba.Bytes,
+            rgba.Width,
+            rgba.Height,
+            RGBLuminanceSource.BitmapFormat.RGBA32);
         return result?.Text;
     }
 }
