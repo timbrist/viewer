@@ -60,3 +60,5 @@ src/OpenIPC.Viewer.Web/wwwroot/
 ## Kept on disk for reference but not tracked.
 /*.md
 !README.md
+
+screens/
