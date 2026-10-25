@@ -7,9 +7,20 @@ import { EmptyCell, LiveTile } from '../components/LiveTile'
 import { StillTile } from '../components/StillTile'
 import { ConfirmModal, TextPromptModal } from '../components/Modals'
 
-// Grid size is the side N of an NxN grid (matches the backend/desktop model);
-// cells = N*N. The UI labels each option by its cell count (1, 4, 9, 16, 25).
+// Grid size is a persisted preset shared with the desktop model. Preset 2 keeps
+// its existing database/API value but renders as the four-camera portrait grid.
 const SIDES = [1, 2, 3, 4, 5]
+
+function gridGeometry(gridSize: number) {
+  const columns = gridSize === 2 ? 1 : gridSize
+  const rows = gridSize === 2 ? 4 : gridSize
+  return { columns, rows, capacity: columns * rows }
+}
+
+function gridLabel(gridSize: number) {
+  const { columns, rows } = gridGeometry(gridSize)
+  return `${columns}×${rows}`
+}
 
 // Refresh rates for stills mode, same ladder as the desktop grid.
 const STILL_INTERVALS = [2, 5, 10, 30, 60]
@@ -41,7 +52,7 @@ function savePref(key: string, value: unknown) {
 //
 // A layout may hold more cameras than the grid has cells (the desktop's 82-camera
 // "Default" is one), so the tile list is paginated exactly like the desktop head:
-// one page = gridSize² cells, page count = ceil(tiles / pageSize). Only the
+// one page = columns×rows cells, page count = ceil(tiles / pageSize). Only the
 // current page gets live tiles — flipping pages tears the old sockets down.
 export function Grid() {
   const { t } = useI18n()
@@ -141,7 +152,7 @@ export function Grid() {
 
   // Pagination of the active layout. Clamped rather than corrected in state, so
   // a layout that shrank under us (another client edited it) still renders.
-  const pageSize = active ? active.gridSize * active.gridSize : 1
+  const pageSize = active ? gridGeometry(active.gridSize).capacity : 1
   const pageCount = active ? Math.max(1, Math.ceil(tiles.length / pageSize)) : 1
   const safePage = Math.min(page, pageCount - 1)
   const pageStart = safePage * pageSize
@@ -174,7 +185,7 @@ export function Grid() {
   }
   const changeDraftSize = (n: number) => {
     setDraftSize(n)
-    setDraftTiles((prev) => Array.from({ length: n * n }, (_, i) => prev[i] ?? null))
+    setDraftTiles((prev) => Array.from({ length: gridGeometry(n).capacity }, (_, i) => prev[i] ?? null))
   }
   const setCell = (i: number, camId: string) =>
     setDraftTiles((prev) => {
@@ -306,7 +317,7 @@ export function Grid() {
           </span>
           {SIDES.map((n) => (
             <button key={n} className={draftSize === n ? 'active' : ''} onClick={() => changeDraftSize(n)}>
-              {n * n}
+              {gridLabel(n)}
             </button>
           ))}
         </div>
@@ -323,7 +334,7 @@ export function Grid() {
             {t('Grid.EditingPage')} {safePage + 1} / {pageCount}
           </p>
         )}
-        <div className={`videos n${draftSize * draftSize}`}>
+        <div className={`videos n${gridGeometry(draftSize).capacity}`}>
           {draftTiles.map((camId, i) => (
             <div className="cell empty-slot" key={i} style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12 }}>
               <select value={camId ?? ''} onChange={(e) => setCell(i, e.target.value)} style={{ maxWidth: '90%' }}>

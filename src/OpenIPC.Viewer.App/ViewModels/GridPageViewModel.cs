@@ -64,15 +64,18 @@ public sealed partial class GridPageViewModel : ViewModelBase,
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(Columns))]
     [NotifyPropertyChangedFor(nameof(Rows))]
+    [NotifyPropertyChangedFor(nameof(PageCapacity))]
     private int _layoutSize = 2;
 
-    public int Columns => LayoutSize;
-    public int Rows => LayoutSize;
+    private GridLayoutGeometry Geometry => GridLayoutGeometry.FromGridSize(LayoutSize);
+    public int Columns => Geometry.Columns;
+    public int Rows => Geometry.Rows;
+    public int PageCapacity => Geometry.Capacity;
 
-    // Pagination within a layout. The visual grid (LayoutSize² cells) is one
+    // Pagination within a layout. The visual grid (Columns × Rows cells) is one
     // page; a layout can hold more cameras than fit, so the member list is
     // windowed by page. Only the current page's cameras get live sessions, so
-    // a 16-camera layout at 2×2 keeps just 4 decoders alive at a time.
+    // a 16-camera layout at 1×4 keeps just 4 decoders alive at a time.
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CurrentPageDisplay))]
     [NotifyPropertyChangedFor(nameof(CanPrevPage))]
@@ -370,12 +373,12 @@ public sealed partial class GridPageViewModel : ViewModelBase,
 
     private async Task RefreshTilesAsync(CancellationToken ct)
     {
-        // One page = the visual grid (LayoutSize² cells). Within a page two caps
+        // One page = the visual grid (Columns × Rows cells). Within a page two caps
         // stack: the page size and the Settings → Video → MaxConcurrentGridSessions
         // ceiling. The lower wins, so a "max 4" user with a 3×3 grid sees 4 live
         // tiles and 5 empty placeholders (which still render via the Slots
         // padding below).
-        var pageSize = LayoutSize * LayoutSize;
+        var pageSize = PageCapacity;
         var capacity = Math.Min(pageSize, Math.Max(1, _userSettings.MaxConcurrentGridSessions));
 
         // Full ordered membership of the active layout (Phase 19.1), mapped onto
@@ -473,9 +476,9 @@ public sealed partial class GridPageViewModel : ViewModelBase,
             catch (Exception ex) { _logger.LogWarning(ex, "Failed to activate tile for {Camera}", camera.Name); }
         }
 
-        // Slots fills the *visual* grid (always LayoutSize²), padding with
+        // Slots fills the *visual* grid, padding with
         // nulls when MaxConcurrentGridSessions is below the layout capacity.
-        var visualCapacity = LayoutSize * LayoutSize;
+        var visualCapacity = PageCapacity;
         Slots.Clear();
         for (var i = 0; i < visualCapacity; i++)
             Slots.Add(i < Tiles.Count ? Tiles[i] : null);
@@ -525,7 +528,7 @@ public sealed partial class GridPageViewModel : ViewModelBase,
         Tiles.Move(fromIndex, toIndex);
 
         // Re-pad Slots so visual order matches the new Tiles order.
-        var visualCapacity = LayoutSize * LayoutSize;
+        var visualCapacity = PageCapacity;
         Slots.Clear();
         for (var i = 0; i < visualCapacity; i++)
             Slots.Add(i < Tiles.Count ? Tiles[i] : null);
@@ -537,7 +540,7 @@ public sealed partial class GridPageViewModel : ViewModelBase,
             // Tiles holds only the current page's visible prefix; reorder within
             // the full member list (offset by the page) so cameras on other pages
             // and beyond the session cap keep their place.
-            var offset = CurrentPage * LayoutSize * LayoutSize;
+            var offset = CurrentPage * PageCapacity;
             var from = offset + fromIndex;
             var to = offset + toIndex;
             var full = (await _layouts.GetTilesAsync(a.Id, ct).ConfigureAwait(true)).ToList();
@@ -591,11 +594,11 @@ public sealed partial class GridPageViewModel : ViewModelBase,
         }
     }
 
-    // Re-pad Slots to the visual grid size (LayoutSize²), filling trailing
+    // Re-pad Slots to the visual grid capacity, filling trailing
     // gaps with null placeholders.
     private void RebuildSlots()
     {
-        var visualCapacity = LayoutSize * LayoutSize;
+        var visualCapacity = PageCapacity;
         Slots.Clear();
         for (var i = 0; i < visualCapacity; i++)
             Slots.Add(i < Tiles.Count ? Tiles[i] : null);

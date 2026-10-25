@@ -96,8 +96,8 @@ export const LiveTile = memo(function LiveTile({ camera }: { camera: CameraDto }
   )
 })
 
-// A dashed placeholder for the unused slots of a layout (e.g. a 9-grid with only
-// 5 cameras), so the arrangement stays a regular NxN.
+// A dashed placeholder for unused layout slots (e.g. a nine-cell preset with
+// only five cameras), so the configured row/column geometry stays intact.
 export function EmptyCell() {
   return (
     <div className="cell empty-slot">

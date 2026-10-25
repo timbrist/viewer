@@ -17,8 +17,9 @@ namespace OpenIPC.Viewer.Web.Api;
 // may be absent (503). Deferred from Phase 20 §20.3 — the repo was already wired.
 public static class LayoutApi
 {
-    // Grid size is the side N of an NxN grid (N cells per row; N*N total), matching
-    // the desktop model. 1..5 → 1, 4, 9, 16, 25 cells. Anything else is coerced.
+    // Grid size is the persisted layout preset shared with the desktop model.
+    // Preset 2 remains backward-compatible in storage but renders as 1×4;
+    // the other presets render as NxN. Anything outside 1..5 is coerced.
     private static readonly int[] AllowedSizes = { 1, 2, 3, 4, 5 };
 
     public static void MapLayoutEndpoints(this WebApplication app)

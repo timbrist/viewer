@@ -52,7 +52,7 @@
                 Background="{StaticResource Bg2Brush}"
                 BorderBrush="{StaticResource BorderMediumBrush}" BorderThickness="1"
                 Foreground="{StaticResource TextPrimaryBrush}" />
-        <Button Content="2×2" Command="{Binding SetLayoutCommand}" CommandParameter="2"
+        <Button Content="1×4" Command="{Binding SetLayoutCommand}" CommandParameter="2"
                 Padding="10,6" CornerRadius="6"
                 Background="{StaticResource Bg2Brush}"
                 BorderBrush="{StaticResource BorderMediumBrush}" BorderThickness="1"
@@ -319,7 +319,7 @@
       </ItemsControl.ItemTemplate>
     </ItemsControl>
 
-    <!-- Pager: < 1 2 3 > — pages of the active layout (LayoutSize² per page). -->
+    <!-- Pager: < 1 2 3 > — pages of the active layout (Columns × Rows per page). -->
     <Border Grid.Row="3"
             IsVisible="{Binding HasMultiplePages}"
             HorizontalAlignment="Center"

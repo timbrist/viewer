@@ -1,4 +1,4 @@
--- Phase 19.1 — tabbed layouts. Each layout owns its grid size and an ordered set
+-- Phase 19.1 — tabbed layouts. Each layout owns its grid preset and an ordered set
 -- of camera tiles (LayoutTiles). Seed a single "Default" layout from the current
 -- IncludedInGrid cameras so the existing single grid becomes the first tab with
 -- no data loss.
