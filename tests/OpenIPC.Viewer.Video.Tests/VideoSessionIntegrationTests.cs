@@ -1,12 +1,51 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using Microsoft.Extensions.Logging.Abstractions;
 using OpenIPC.Viewer.Core.Video;
 using OpenIPC.Viewer.Video;
+using OpenIPC.Viewer.Video.Pipeline;
 
 namespace OpenIPC.Viewer.Video.Tests;
 
 public sealed class VideoSessionIntegrationTests
 {
     private static IVideoEngine NewEngine() => new FfmpegVideoEngine(NullLoggerFactory.Instance);
+
+    [SkippableFact]
+    public async Task DisposeInterruptsBlockedRtspHandshake()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        var session = new FfmpegVideoSession(
+            VideoSessionOptions.Default(new Uri($"rtsp://127.0.0.1:{port}/blocked")) with
+            {
+                AutoReconnect = false,
+                HwAccel = HwAccelHint.None,
+            },
+            hwFactory: null,
+            NullLogger<FfmpegVideoSession>.Instance);
+
+        try
+        {
+            await session.StartAsync(CancellationToken.None);
+        }
+        catch (Exception ex) when (ex is NotSupportedException or DllNotFoundException)
+        {
+            Skip.If(true, $"FFmpeg native libraries unavailable: {ex.Message}");
+        }
+
+        using var accepted = await listener.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        var stopwatch = Stopwatch.StartNew();
+
+        await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(3),
+            $"Blocked FFmpeg worker took {stopwatch.Elapsed} to stop");
+        Assert.Equal(SessionState.Idle, session.State);
+    }
 
     [SkippableFact]
     public async Task SessionReachesPlaying_AndReceivesFrames()

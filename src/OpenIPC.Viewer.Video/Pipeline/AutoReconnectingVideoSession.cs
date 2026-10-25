@@ -210,6 +210,16 @@ internal sealed class AutoReconnectingVideoSession : IVideoSession
             {
                 return;
             }
+            catch (TimeoutException ex)
+            {
+                // An inner worker that did not stop may still own its RTSP
+                // socket and native callbacks. Never create another session on
+                // top of it: retain the inner reference and require an explicit
+                // retry (or process restart) after surfacing the hard failure.
+                _logger.LogCritical(ex, "Reconnect aborted because the previous video worker did not exit");
+                SetState(SessionState.Failed, ex.Message);
+                return;
+            }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Reconnect loop crashed");

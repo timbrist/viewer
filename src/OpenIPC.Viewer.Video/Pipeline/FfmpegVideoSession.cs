@@ -14,6 +14,8 @@ namespace OpenIPC.Viewer.Video.Pipeline;
 
 internal sealed class FfmpegVideoSession : IVideoSession
 {
+    private static readonly TimeSpan DisposeGrace = TimeSpan.FromSeconds(10);
+
     private readonly VideoSessionOptions _options;
     private readonly IHwDecoderFactory? _hwFactory;
     private readonly ILogger<FfmpegVideoSession> _logger;
@@ -34,6 +36,9 @@ internal sealed class FfmpegVideoSession : IVideoSession
 
     private Thread? _thread;
     private CancellationTokenSource? _cts;
+    private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly object _disposeLock = new();
+    private Task? _disposeTask;
     private SessionState _state = SessionState.Idle;
     private string? _lastError;
 
@@ -59,6 +64,9 @@ internal sealed class FfmpegVideoSession : IVideoSession
     // Held for the lifetime of the codec context to keep the unmanaged
     // function pointer alive — FFmpeg invokes it via the AVCodecContext.
     private AVCodecContext_get_format? _getFormatDelegate;
+    // Rooted for the entire demuxer lifetime. FFmpeg invokes this from native
+    // blocking calls, so a local delegate could be collected while still in use.
+    private AVIOInterruptCB_callback? _interruptDelegate;
     private AVPixelFormat _selectedHwPixFmt = AVPixelFormat.AV_PIX_FMT_NONE;
 
     // Snapshot of the most recently decoded frame, kept around for SnapshotAsync.
@@ -100,7 +108,7 @@ internal sealed class FfmpegVideoSession : IVideoSession
         FfmpegRuntime.EnsureInitialized();
         SetState(SessionState.Connecting);
 
-        _cts = new CancellationTokenSource();
+        _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _thread = new Thread(Run)
         {
             IsBackground = true,
@@ -153,22 +161,51 @@ internal sealed class FfmpegVideoSession : IVideoSession
         SetState(SessionState.Playing);
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
+    {
+        lock (_disposeLock)
+        {
+            // A timed-out attempt deliberately leaves native callback state
+            // intact. Permit a later caller to retry cleanup after the worker
+            // eventually observes cancellation and exits.
+            if (_disposeTask is null || _disposeTask.IsFaulted || _disposeTask.IsCanceled)
+                _disposeTask = DisposeCoreAsync();
+            return new ValueTask(_disposeTask);
+        }
+    }
+
+    private async Task DisposeCoreAsync()
     {
         _cts?.Cancel();
-        // Unblock the decode gate so a paused thread observes cancellation and
-        // exits instead of parking forever.
+        // Unblock Smart Pause. The interrupt callback separately unblocks
+        // avformat_open_input / avformat_find_stream_info / av_read_frame.
         _decodeGate.Set();
-        if (_thread is { IsAlive: true })
+
+        if (_thread is not null)
         {
-            await Task.Run(() => _thread.Join(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+            try
+            {
+                await _stopped.Task.WaitAsync(DisposeGrace).ConfigureAwait(false);
+            }
+            catch (TimeoutException ex)
+            {
+                // Do not tear down the CTS, gate, subjects, or rooted native
+                // callbacks while the worker may still be using them. Throwing
+                // also prevents AutoReconnectingVideoSession from opening a new
+                // socket on top of a worker that failed to stop.
+                throw new TimeoutException(
+                    $"FFmpeg worker for {_options.RtspUri.Host} did not exit within {DisposeGrace.TotalSeconds:0}s; reconnect aborted",
+                    ex);
+            }
         }
+
         _frames.OnCompleted();
         _audioFrames.OnCompleted();
         _stateChanged.OnCompleted();
         _telemetry.OnCompleted();
         _cts?.Dispose();
         _decodeGate.Dispose();
+        _interruptDelegate = null;
     }
 
     private unsafe void Run()
@@ -190,10 +227,25 @@ internal sealed class FfmpegVideoSession : IVideoSession
         var swsSrcPixFmt = AVPixelFormat.AV_PIX_FMT_NONE;
         var hwActive = false;
 
+        var failed = false;
         try
         {
             BuildOpts(&opts);
             fmtCtx = ffmpeg.avformat_alloc_context();
+            if (fmtCtx == null)
+                throw new InvalidOperationException("avformat_alloc_context returned null");
+
+            // Install before open: connect, RTSP handshake, stream probing, and
+            // packet reads can all block inside libavformat.
+            _interruptDelegate = OnInterrupt;
+            fmtCtx->interrupt_callback = new AVIOInterruptCB
+            {
+                callback = new AVIOInterruptCB_callback_func
+                {
+                    Pointer = Marshal.GetFunctionPointerForDelegate(_interruptDelegate),
+                },
+                opaque = null,
+            };
             var url = BuildUrlWithCredentials(_options.RtspUri, _options.Credentials);
 
             var ret = ffmpeg.avformat_open_input(&fmtCtx, url, null, &opts);
@@ -368,29 +420,46 @@ internal sealed class FfmpegVideoSession : IVideoSession
                 }
             }
         }
+        catch (Exception) when (_cts?.IsCancellationRequested == true)
+        {
+            // Expected shutdown. The interrupt callback makes FFmpeg surface an
+            // error such as AVERROR_EXIT; it is cancellation, not a stream fault.
+        }
         catch (Exception ex)
         {
+            failed = true;
             _logger.LogError(ex, "Video session loop failed");
             SetState(SessionState.Failed, ex.Message);
-            return;
         }
         finally
         {
-            if (sws != null) ffmpeg.sws_freeContext(sws);
-            if (swr != null) { var p = swr; ffmpeg.swr_free(&p); }
-            if (frame != null) { var p = frame; ffmpeg.av_frame_free(&p); }
-            if (swFrame != null) { var p = swFrame; ffmpeg.av_frame_free(&p); }
-            if (audioFrame != null) { var p = audioFrame; ffmpeg.av_frame_free(&p); }
-            if (packet != null) { var p = packet; ffmpeg.av_packet_free(&p); }
-            if (codecCtx != null) { var p = codecCtx; ffmpeg.avcodec_free_context(&p); }
-            if (audioCtx != null) { var p = audioCtx; ffmpeg.avcodec_free_context(&p); }
-            if (hwDeviceCtx != null) { var p = hwDeviceCtx; ffmpeg.av_buffer_unref(&p); }
-            if (fmtCtx != null) ffmpeg.avformat_close_input(&fmtCtx);
-            if (opts != null) ffmpeg.av_dict_free(&opts);
-        }
+            try
+            {
+                if (sws != null) ffmpeg.sws_freeContext(sws);
+                if (swr != null) { var p = swr; ffmpeg.swr_free(&p); }
+                if (frame != null) { var p = frame; ffmpeg.av_frame_free(&p); }
+                if (swFrame != null) { var p = swFrame; ffmpeg.av_frame_free(&p); }
+                if (audioFrame != null) { var p = audioFrame; ffmpeg.av_frame_free(&p); }
+                if (packet != null) { var p = packet; ffmpeg.av_packet_free(&p); }
+                if (codecCtx != null) { var p = codecCtx; ffmpeg.avcodec_free_context(&p); }
+                if (audioCtx != null) { var p = audioCtx; ffmpeg.avcodec_free_context(&p); }
+                if (hwDeviceCtx != null) { var p = hwDeviceCtx; ffmpeg.av_buffer_unref(&p); }
+                if (fmtCtx != null) ffmpeg.avformat_close_input(&fmtCtx);
+                if (opts != null) ffmpeg.av_dict_free(&opts);
 
-        SetState(SessionState.Idle);
+                if (!failed)
+                    SetState(SessionState.Idle);
+            }
+            finally
+            {
+                _stopped.TrySetResult();
+            }
+        }
     }
+
+    // Returning non-zero asks libavformat to abort its current blocking call.
+    private unsafe int OnInterrupt(void* opaque) =>
+        _cts?.IsCancellationRequested == true ? 1 : 0;
 
     private unsafe bool TryEnableHw(AVCodecContext* ctx, HwAccelHint hint, AVBufferRef** outDeviceCtx)
     {
@@ -703,7 +772,11 @@ internal sealed class FfmpegVideoSession : IVideoSession
             _ => "tcp",
         };
         ffmpeg.av_dict_set(opts, "rtsp_transport", transport, 0);
-        ffmpeg.av_dict_set(opts, "stimeout", "5000000", 0);          // 5s socket timeout (µs)
+        // FFmpeg 7.1 uses "timeout" for RTSP. Keep stimeout for older builds;
+        // rw_timeout covers the underlying protocol IO as a second backstop.
+        ffmpeg.av_dict_set(opts, "timeout", "5000000", 0);           // 5s socket timeout (µs)
+        ffmpeg.av_dict_set(opts, "stimeout", "5000000", 0);
+        ffmpeg.av_dict_set(opts, "rw_timeout", "5000000", 0);
         ffmpeg.av_dict_set(opts, "max_delay", "200000", 0);          // 200ms reorder window
         ffmpeg.av_dict_set(opts, "buffer_size", "1048576", 0);
         ffmpeg.av_dict_set(opts, "reorder_queue_size", "0", 0);
