@@ -8,7 +8,7 @@ namespace OpenIPC.Viewer.Infrastructure.Video.Decoders;
 [SupportedOSPlatform("linux")]
 public sealed class VaapiDecoderFactory : IHwDecoderFactory
 {
-    private const string RenderNode = "/dev/dri/renderD128";
+    private const string RenderNode = "/dev/dri/renderD129";
 
     public HwAccelHint Kind => HwAccelHint.VaApi;
 

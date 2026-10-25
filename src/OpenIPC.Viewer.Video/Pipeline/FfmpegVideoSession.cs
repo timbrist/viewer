@@ -461,31 +461,55 @@ internal sealed class FfmpegVideoSession : IVideoSession
     private unsafe int OnInterrupt(void* opaque) =>
         _cts?.IsCancellationRequested == true ? 1 : 0;
 
-    private unsafe bool TryEnableHw(AVCodecContext* ctx, HwAccelHint hint, AVBufferRef** outDeviceCtx)
+    private unsafe bool TryEnableHw(
+        AVCodecContext* ctx,
+        HwAccelHint hint,
+        AVBufferRef** outDeviceCtx)
     {
         var (deviceType, hwPixFmt) = HwAccelSelector.MapToFfmpeg(hint);
+
         AVBufferRef* device = null;
-        var ret = ffmpeg.av_hwdevice_ctx_create(&device, deviceType, null, null, 0);
+
+        string? deviceName = null;
+
+        if (hint == HwAccelHint.VaApi)
+        {
+            deviceName =
+                Environment.GetEnvironmentVariable("OPENIPC_VAAPI_DEVICE")
+                ?? "/dev/dri/renderD128";
+        }
+
+        var ret = ffmpeg.av_hwdevice_ctx_create(
+            &device,
+            deviceType,
+            deviceName,
+            null,
+            0);
+
         if (ret < 0)
         {
-            _logger.LogWarning("av_hwdevice_ctx_create({Type}) failed: {Err}", deviceType, FfmpegError.Describe(ret));
+            _logger.LogWarning(
+                "av_hwdevice_ctx_create({Type}, {Device}) failed: {Err}",
+                deviceType,
+                deviceName,
+                FfmpegError.Describe(ret));
+
             return false;
         }
 
         ctx->hw_device_ctx = ffmpeg.av_buffer_ref(device);
         *outDeviceCtx = device;
 
-        // Closure over hwPixFmt — keep the delegate rooted via instance field
-        // so the unmanaged function pointer remains valid for the codec's life.
         _selectedHwPixFmt = hwPixFmt;
         _getFormatDelegate = GetFormatCallback;
+
         ctx->get_format = new AVCodecContext_get_format_func
         {
             Pointer = Marshal.GetFunctionPointerForDelegate(_getFormatDelegate),
         };
+
         return true;
     }
-
     private unsafe AVPixelFormat GetFormatCallback(AVCodecContext* ctx, AVPixelFormat* fmts)
     {
         // First pass: pick the HW pixfmt if the decoder offers it.
