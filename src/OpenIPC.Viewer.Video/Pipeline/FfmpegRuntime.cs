@@ -29,6 +29,8 @@ internal static class FfmpegRuntime
         _lastNativeError = null;
         return v;
     }
+
+    internal static void ClearLastNativeError() => _lastNativeError = null;
     // Serializes the one-time native init. The old design used an Interlocked
     // CompareExchange flag, but that let the *second* caller return "ready"
     // the instant the first caller flipped the flag — before its (slow)

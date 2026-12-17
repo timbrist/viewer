@@ -34,9 +34,40 @@ public sealed class AutoReconnectingVideoSessionTests
     }
 
     [Fact]
-    public async Task StopsReconnectLoopWhenPreviousSessionCannotStop()
+    public async Task WaitsForPreviousWorkerThenResumesReconnectLoop()
     {
         var first = new ControllableSession { DisposeError = new TimeoutException("worker still alive") };
+        var second = new ControllableSession();
+        var created = 0;
+
+        await using var session = new AutoReconnectingVideoSession(
+            () => Interlocked.Increment(ref created) == 1 ? first : second,
+            NullLogger<AutoReconnectingVideoSession>.Instance,
+            _ => TimeSpan.FromMilliseconds(10));
+
+        await session.StartAsync(CancellationToken.None);
+        await WaitUntilAsync(() => first.Started);
+
+        first.Fail("stream stalled");
+        await WaitUntilAsync(() => session.State == SessionState.Failed);
+        await Task.Delay(TimeSpan.FromMilliseconds(100));
+
+        Assert.Equal(1, Volatile.Read(ref created));
+        Assert.Contains("worker still alive", session.LastError);
+
+        // Once the same quarantined worker can be cleaned up, reconnect resumes.
+        first.DisposeError = null;
+        first.AllowDispose();
+        await WaitUntilAsync(() => Volatile.Read(ref created) == 2, TimeSpan.FromSeconds(4));
+
+        Assert.True(second.Started);
+        second.AllowDispose();
+    }
+
+    [Fact]
+    public async Task AuthenticationFailureDoesNotRetry()
+    {
+        var first = new ControllableSession();
         var created = 0;
 
         await using var session = new AutoReconnectingVideoSession(
@@ -45,21 +76,17 @@ public sealed class AutoReconnectingVideoSessionTests
                 Interlocked.Increment(ref created);
                 return first;
             },
-            NullLogger<AutoReconnectingVideoSession>.Instance);
+            NullLogger<AutoReconnectingVideoSession>.Instance,
+            _ => TimeSpan.FromMilliseconds(10));
 
         await session.StartAsync(CancellationToken.None);
         await WaitUntilAsync(() => first.Started);
-
-        first.Fail("stream stalled");
+        first.Fail("401 Unauthorized");
         await WaitUntilAsync(() => session.State == SessionState.Failed);
-        await Task.Delay(TimeSpan.FromMilliseconds(1200));
+        await Task.Delay(TimeSpan.FromMilliseconds(100));
 
         Assert.Equal(1, Volatile.Read(ref created));
-        Assert.Equal("worker still alive", session.LastError);
-
-        // The wrapper intentionally retains the failed inner session. Make its
-        // second, final disposal succeed so test cleanup can complete.
-        first.DisposeError = null;
+        Assert.Equal("401 Unauthorized", session.LastError);
         first.AllowDispose();
     }
 
