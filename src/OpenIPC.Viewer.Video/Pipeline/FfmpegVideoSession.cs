@@ -15,6 +15,12 @@ namespace OpenIPC.Viewer.Video.Pipeline;
 internal sealed class FfmpegVideoSession : IVideoSession
 {
     private static readonly TimeSpan DisposeGrace = TimeSpan.FromSeconds(10);
+    // Per-call wall-clock budgets for blocking libavformat operations. Socket
+    // timeout options alone do not bound peers that accept TCP then stall or
+    // trickle bytes. The interrupt callback enforces these deadlines.
+    private const long ConnectBudgetMs = 15_000;
+    private const long ReadBudgetMs = 10_000;
+    private const long CloseBudgetMs = 1_000;
 
     private readonly VideoSessionOptions _options;
     private readonly IHwDecoderFactory? _hwFactory;
@@ -39,6 +45,10 @@ internal sealed class FfmpegVideoSession : IVideoSession
     private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly object _disposeLock = new();
     private Task? _disposeTask;
+    // Environment.TickCount64 deadline for the native call currently in flight.
+    private long _ioDeadlineMs = long.MaxValue;
+    // Dispose sets this before cancellation so blocking native I/O exits now.
+    private volatile bool _abortIo;
     private SessionState _state = SessionState.Idle;
     private string? _lastError;
 
@@ -176,6 +186,7 @@ internal sealed class FfmpegVideoSession : IVideoSession
 
     private async Task DisposeCoreAsync()
     {
+        _abortIo = true;
         _cts?.Cancel();
         // Unblock Smart Pause. The interrupt callback separately unblocks
         // avformat_open_input / avformat_find_stream_info / av_read_frame.
@@ -248,11 +259,15 @@ internal sealed class FfmpegVideoSession : IVideoSession
             };
             var url = BuildUrlWithCredentials(_options.RtspUri, _options.Credentials);
 
+            ArmIoDeadline(ConnectBudgetMs);
+            FfmpegRuntime.ClearLastNativeError();
             var ret = ffmpeg.avformat_open_input(&fmtCtx, url, null, &opts);
-            FfmpegError.ThrowIfError(ret, "avformat_open_input");
+            ThrowIfIoError(ret, "avformat_open_input", ConnectBudgetMs);
 
+            ArmIoDeadline(ConnectBudgetMs);
+            FfmpegRuntime.ClearLastNativeError();
             ret = ffmpeg.avformat_find_stream_info(fmtCtx, null);
-            FfmpegError.ThrowIfError(ret, "avformat_find_stream_info");
+            ThrowIfIoError(ret, "avformat_find_stream_info", ConnectBudgetMs);
 
             for (var i = 0; i < (int)fmtCtx->nb_streams; i++)
             {
@@ -338,15 +353,19 @@ internal sealed class FfmpegVideoSession : IVideoSession
                     audioProbedNoTrack = false; // a later re-enable should retry setup
                 }
 
+                ArmIoDeadline(ReadBudgetMs);
+                FfmpegRuntime.ClearLastNativeError();
                 ret = ffmpeg.av_read_frame(fmtCtx, packet);
                 if (ret < 0)
                 {
+                    if (_cts.IsCancellationRequested)
+                        break;
                     if (ret == ffmpeg.AVERROR_EOF)
                     {
                         _logger.LogInformation("RTSP stream EOF");
                         break;
                     }
-                    _logger.LogWarning("av_read_frame failed: {Err}", FfmpegError.Describe(ret));
+                    ThrowIfIoError(ret, "av_read_frame", ReadBudgetMs);
                     break;
                 }
 
@@ -444,6 +463,9 @@ internal sealed class FfmpegVideoSession : IVideoSession
                 if (codecCtx != null) { var p = codecCtx; ffmpeg.avcodec_free_context(&p); }
                 if (audioCtx != null) { var p = audioCtx; ffmpeg.avcodec_free_context(&p); }
                 if (hwDeviceCtx != null) { var p = hwDeviceCtx; ffmpeg.av_buffer_unref(&p); }
+                // RTSP close may send TEARDOWN. Bound it independently so an
+                // unreachable camera cannot wedge cleanup and all future retries.
+                ArmIoDeadline(CloseBudgetMs);
                 if (fmtCtx != null) ffmpeg.avformat_close_input(&fmtCtx);
                 if (opts != null) ffmpeg.av_dict_free(&opts);
 
@@ -459,7 +481,21 @@ internal sealed class FfmpegVideoSession : IVideoSession
 
     // Returning non-zero asks libavformat to abort its current blocking call.
     private unsafe int OnInterrupt(void* opaque) =>
-        _cts?.IsCancellationRequested == true ? 1 : 0;
+        _abortIo || _cts?.IsCancellationRequested == true ||
+        Environment.TickCount64 > Volatile.Read(ref _ioDeadlineMs) ? 1 : 0;
+
+    private void ThrowIfIoError(int ret, string operation, long budgetMs)
+    {
+        if (ret < 0 && !_abortIo &&
+            Environment.TickCount64 > Volatile.Read(ref _ioDeadlineMs))
+        {
+            throw new TimeoutException($"{operation} timed out after {budgetMs / 1000}s");
+        }
+        FfmpegError.ThrowIfError(ret, operation);
+    }
+
+    private void ArmIoDeadline(long budgetMs) =>
+        Volatile.Write(ref _ioDeadlineMs, Environment.TickCount64 + budgetMs);
 
     private unsafe bool TryEnableHw(
         AVCodecContext* ctx,
