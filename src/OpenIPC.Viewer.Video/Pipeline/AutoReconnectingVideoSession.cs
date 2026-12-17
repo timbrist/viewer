@@ -14,18 +14,25 @@ namespace OpenIPC.Viewer.Video.Pipeline;
 // attempts with no frame the wrapper surfaces Offline (the interactive error
 // cell) while still probing at the 30s cadence. A watchdog forces a reconnect
 // when a "Playing" stream stops delivering frames — FFmpeg can sit on a dead
-// RTSP socket without erroring. Auth errors (401, Unauthorized, EACCES) abort
-// permanently — we never retry against a wrong password (would lock the camera
-// out / DDoS it). Phase 12.3.
+// RTSP socket without erroring — or when an attempt never gets past Connecting.
+// A native worker that is still unwinding is quarantined and cleanup is retried
+// before another session is created. Auth errors (401, Unauthorized, EACCES)
+// abort permanently — we never retry against a wrong password (would lock the
+// camera out / DDoS it). Phase 12.3.
 internal sealed class AutoReconnectingVideoSession : IVideoSession
 {
     // No decoded frame for this long while Playing → treat the stream as hung.
-    private const long FrameTimeoutTicks = 5 * TimeSpan.TicksPerSecond;
+    private const long FrameTimeoutMs = 5_000;
+    // Stuck in Connecting this long → abandon the attempt. This is deliberately
+    // above the inner session's open/probe budgets; it catches setup work outside
+    // libavformat (for example a wedged hardware decoder).
+    private const long ConnectTimeoutMs = 45_000;
     // Consecutive failed attempts (no successful frame) before going Offline.
     private const int ColdFailures = 5;
 
     private readonly Func<IVideoSession> _innerFactory;
     private readonly ILogger _logger;
+    private readonly Func<int, TimeSpan> _cleanupRetryDelay;
 
     private readonly Subject<VideoFrame> _frames = new();
     private readonly Subject<AudioFrame> _audioFrames = new();
@@ -36,11 +43,11 @@ internal sealed class AutoReconnectingVideoSession : IVideoSession
     private SessionState _state = SessionState.Idle;
     private string? _lastError;
 
-    // Watchdog shared state. _lastActivityTicks is the UTC tick of the last
-    // frame (or the moment Playing was reached); _watching gates the watchdog
-    // so it only fires while the inner session believes it is Playing.
-    private long _lastActivityTicks;
+    // Monotonic activity timestamp: wall-clock/NTP changes must not stretch or
+    // skip a reconnect deadline.
+    private long _lastActivityMs;
     private volatile bool _watching;
+    private volatile bool _connecting;
     // Transition-only logging — avoids a log line per retry attempt.
     private SessionState _lastLoggedState = SessionState.Idle;
 
@@ -53,10 +60,14 @@ internal sealed class AutoReconnectingVideoSession : IVideoSession
     // default); once set, re-applied to every reconnected inner session.
     private bool? _audioRequested;
 
-    public AutoReconnectingVideoSession(Func<IVideoSession> innerFactory, ILogger logger)
+    public AutoReconnectingVideoSession(
+        Func<IVideoSession> innerFactory,
+        ILogger logger,
+        Func<int, TimeSpan>? cleanupRetryDelay = null)
     {
         _innerFactory = innerFactory;
         _logger = logger;
+        _cleanupRetryDelay = cleanupRetryDelay ?? CleanupRetryDelay;
     }
 
     public SessionState State { get { lock (_stateLock) return _state; } }
@@ -137,7 +148,7 @@ internal sealed class AutoReconnectingVideoSession : IVideoSession
 
             using var framesSub = inner.Frames.Subscribe(f =>
             {
-                Volatile.Write(ref _lastActivityTicks, DateTime.UtcNow.Ticks);
+                Volatile.Write(ref _lastActivityMs, Environment.TickCount64);
                 // A real decoded frame means the connection is healthy — reset the
                 // backoff so a later blip starts again from 1s, not the capped 30s.
                 if (!sawFrame) { sawFrame = true; attempt = 0; }
@@ -149,13 +160,21 @@ internal sealed class AutoReconnectingVideoSession : IVideoSession
             {
                 if (s == SessionState.Playing)
                 {
-                    Volatile.Write(ref _lastActivityTicks, DateTime.UtcNow.Ticks);
+                    Volatile.Write(ref _lastActivityMs, Environment.TickCount64);
+                    _connecting = false;
                     _watching = true;
                     LogTransition(SessionState.Playing, null);
+                }
+                else if (s == SessionState.Connecting)
+                {
+                    Volatile.Write(ref _lastActivityMs, Environment.TickCount64);
+                    _watching = false;
+                    _connecting = true;
                 }
                 else
                 {
                     _watching = false;
+                    _connecting = false;
                 }
                 SetState(s);
                 if (s is SessionState.Failed or SessionState.Idle)
@@ -172,6 +191,7 @@ internal sealed class AutoReconnectingVideoSession : IVideoSession
                 {
                     var error = await failed.Task.ConfigureAwait(false);
                     _watching = false;
+                    _connecting = false;
 
                     if (IsAuthFailure(error))
                     {
@@ -199,7 +219,8 @@ internal sealed class AutoReconnectingVideoSession : IVideoSession
                     // emits a terminal Idle as it unwinds, which would otherwise
                     // clobber the Reconnecting/Offline badge we just set.
                     stateSub.Dispose();
-                    await inner.DisposeAsync().ConfigureAwait(false);
+                    if (!await DisposeForReconnectAsync(inner, ct).ConfigureAwait(false))
+                        return;
                     _activeInner = null;
 
                     try { await Task.Delay(delay, ct).ConfigureAwait(false); }
@@ -208,16 +229,6 @@ internal sealed class AutoReconnectingVideoSession : IVideoSession
             }
             catch (OperationCanceledException)
             {
-                return;
-            }
-            catch (TimeoutException ex)
-            {
-                // An inner worker that did not stop may still own its RTSP
-                // socket and native callbacks. Never create another session on
-                // top of it: retain the inner reference and require an explicit
-                // retry (or process restart) after surfacing the hard failure.
-                _logger.LogCritical(ex, "Reconnect aborted because the previous video worker did not exit");
-                SetState(SessionState.Failed, ex.Message);
                 return;
             }
             catch (Exception ex)
@@ -229,10 +240,46 @@ internal sealed class AutoReconnectingVideoSession : IVideoSession
         }
     }
 
-    // Background frame watchdog. While the inner session reports Playing, a gap
-    // of FrameTimeoutTicks with no decoded frame means the stream is hung — push
-    // the same failure path as an explicit disconnect. Disposing the returned
-    // handle cancels the loop.
+    // Do not create a replacement while the previous native worker may still own
+    // sockets/callbacks. A cleanup timeout is recoverable: FfmpegVideoSession
+    // permits another DisposeAsync attempt after its worker eventually exits.
+    private async Task<bool> DisposeForReconnectAsync(IVideoSession inner, CancellationToken ct)
+    {
+        var cleanupAttempt = 0;
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await inner.DisposeAsync().ConfigureAwait(false);
+                return true;
+            }
+            catch (TimeoutException ex)
+            {
+                cleanupAttempt++;
+                var delay = _cleanupRetryDelay(cleanupAttempt);
+                var message = $"{ex.Message} Waiting {delay.TotalSeconds:0}s before cleanup retry.";
+                _logger.LogWarning(ex,
+                    "Previous video worker is still stopping; cleanup retry {Attempt} in {DelaySeconds}s",
+                    cleanupAttempt, delay.TotalSeconds);
+                SetState(SessionState.Failed, message);
+                LogTransition(SessionState.Failed, message);
+
+                try { await Task.Delay(delay, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return false; }
+            }
+        }
+        return false;
+    }
+
+    private static TimeSpan CleanupRetryDelay(int attempt) => attempt switch
+    {
+        <= 1 => TimeSpan.FromSeconds(5),
+        2 => TimeSpan.FromSeconds(10),
+        _ => TimeSpan.FromSeconds(30),
+    };
+
+    // Background watchdog. While Playing, a frame gap means the stream is hung;
+    // while Connecting, a connect deadline catches setup outside libavformat.
     private IDisposable StartWatchdog(TaskCompletionSource<string?> failed, CancellationToken ct)
     {
         var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -243,11 +290,15 @@ internal sealed class AutoReconnectingVideoSession : IVideoSession
                 while (!cts.IsCancellationRequested)
                 {
                     await Task.Delay(1000, cts.Token).ConfigureAwait(false);
-                    if (!_watching) continue;
-                    var idle = DateTime.UtcNow.Ticks - Volatile.Read(ref _lastActivityTicks);
-                    if (idle > FrameTimeoutTicks)
+                    var idle = Environment.TickCount64 - Volatile.Read(ref _lastActivityMs);
+                    if (_watching && idle > FrameTimeoutMs)
                     {
                         failed.TrySetResult("Stream stalled (no frames for 5s)");
+                        return;
+                    }
+                    if (_connecting && idle > ConnectTimeoutMs)
+                    {
+                        failed.TrySetResult("Connect timed out (no stream after 45s)");
                         return;
                     }
                 }
